@@ -1,6 +1,6 @@
 // 東美棚卸 — オフラインで動く棚卸アプリ
 'use strict';
-const APP_VERSION = '1.1.0';
+const APP_VERSION = '1.2.0';
 
 /* ===== 小物 ===== */
 const $ = (s, el = document) => el.querySelector(s);
@@ -95,7 +95,7 @@ function valueOf(l) {
   const byRate = () => ({ type: '上代×掛率', rate, unit: l.jodai * rate, amount: Math.round(l.jodai * rate * l.qty) });
   if (l.kind === 'manual_gedai' && l.gedai != null) return { type: '手入力の下代', rate: null, unit: l.gedai, amount: Math.round(l.gedai * l.qty) };
   if (l.gedai != null && l.kind !== 'manual_jodai') {
-    if (rate != null && useRateFor(l.supplier, l.maker)) return byRate();
+    if (rate != null && !(l.fix && l.gedai !== l.mGedai) && useRateFor(l.supplier, l.maker)) return byRate();
     return { type: 'マスタの下代', rate: null, unit: l.gedai, amount: Math.round(l.gedai * l.qty) };
   }
   if (l.jodai != null) return rate != null ? byRate() : { type: '掛率未設定', rate: null, unit: null, amount: null };
@@ -103,10 +103,65 @@ function valueOf(l) {
 }
 function priceLabel(x) {
   const v = valueOf({ ...x, qty: 1 });
-  if (v.type === 'マスタの下代' || v.type === '手入力の下代') return `下代 ¥${yen(x.gedai)}`;
-  if (v.type === '上代×掛率') return `下代 ¥${yen(v.unit)}（上代 ¥${yen(x.jodai)} × ${v.rate}）`;
-  if (v.type === '掛率未設定') return `上代 ¥${yen(x.jodai)} <span class="badge b-warn">掛率未設定</span>`;
-  return '<span class="badge b-warn">金額なし</span>';
+  const j = x.jodai != null ? `上代 ¥${yen(x.jodai)}` : '上代 —';
+  const g = v.unit != null ? `下代 ¥${yen(v.unit)}${v.type === '上代×掛率' ? `（×${v.rate}）` : ''}` : `<span class="badge b-warn">${v.type}</span>`;
+  return j + '｜' + g + (x.fix ? '<span class="badge b-blue">価格修正</span>' : '');
+}
+
+/* ===== 価格の修正（値上げに追いついていないマスタを直す） ===== */
+const pkey = x => [x.supplier, x.jan, x.code, x.name].join('\t');
+// この端末で直した価格（同じ商品のいちばん新しい修正）
+function fixOf(p) {
+  let f = null;
+  S.lines.forEach(l => { if (l.kind === 'master' && l.fix && pkey(l) === pkey(p) && (!f || l.fixAt > f.fixAt)) f = l; });
+  return f;
+}
+// 今の価格（修正があればそれ、なければマスタ）
+function effPrice(p) {
+  const f = fixOf(p);
+  return f ? { jodai: f.jodai, gedai: f.gedai, fix: true, fixAt: f.fixAt } : { jodai: p.jodai, gedai: p.gedai, fix: false, fixAt: 0 };
+}
+// 上代・下代の入力欄
+function priceFieldsHtml(cur) {
+  return `<div class="row" style="margin-top:12px">
+      <div class="field grow"><label>上代（税抜・店頭の価格）</label><input id="pf-j" inputmode="decimal" value="${cur.jodai ?? ''}"></div>
+      <div class="field grow"><label>下代</label><input id="pf-g" inputmode="decimal" value="${cur.gedai ?? ''}"></div>
+    </div><div class="muted" id="pf-note" style="margin:-4px 0 4px"></div>`;
+}
+function bindPriceFields(el, base, cur) {
+  const jEl = $('#pf-j', el), gEl = $('#pf-g', el);
+  let gTouched = false;
+  const note = () => {
+    const j = toNum(jEl.value), g = toNum(gEl.value);
+    const rate = rateFor(base.supplier, base.maker, base.rate);
+    const changed = j !== base.jodai || g !== base.gedai;
+    let t = '';
+    if (g == null && j != null) t = rate != null ? `下代は 上代×${rate} ＝ ¥${yen(j * rate)} で計算します` : '<span class="warn">掛率がないので金額に入りません</span>';
+    else if (g != null) t = (useRateFor(base.supplier, base.maker) && j != null && rate != null && !gTouched && g === base.gedai) ? `掛率表の設定で 上代×${rate} ＝ ¥${yen(j * rate)} で計算します` : '下代をそのまま使います';
+    if (changed) t += `<br><span class="b-blue badge">マスタから修正</span> マスタ：上代 ¥${yen(base.jodai) || '—'}｜下代 ¥${yen(base.gedai) || '—'}`;
+    $('#pf-note', el).innerHTML = t;
+  };
+  jEl.oninput = () => { if (!gTouched && toNum(jEl.value) !== cur.jodai) gEl.value = ''; note(); };
+  gEl.oninput = () => { gTouched = true; note(); };
+  jEl.onfocus = gEl.onfocus = e => e.target.select();
+  note();
+  return () => {
+    const jodai = toNum(jEl.value), gedai = toNum(gEl.value);
+    if (jodai == null && gedai == null) return { error: '上代か下代を入れてください' };
+    if ((jodai != null && jodai < 0) || (gedai != null && gedai < 0)) return { error: '価格が正しくありません' };
+    return { jodai, gedai, fix: jodai !== base.jodai || gedai !== base.gedai };
+  };
+}
+// 直した価格を、この端末の同じ商品の行すべてに入れる
+async function applyFix(base, price) {
+  const at = Date.now();
+  for (const l of S.lines) {
+    if (l.kind !== 'master' || pkey(l) !== pkey(base)) continue;
+    if (l.jodai === price.jodai && l.gedai === price.gedai && !!l.fix === price.fix) continue;
+    l.jodai = price.jodai; l.gedai = price.gedai; l.fix = price.fix; l.fixAt = price.fix ? at : 0;
+    await saveLine(l);
+  }
+  return at;
 }
 
 /* ===== 行の追加・変更 ===== */
@@ -141,7 +196,7 @@ async function sendAll(manual) {
   S.sending = true; renderHeader();
   const startedAt = Date.now();
   try {
-    const lines = S.lines.map(l => ({ id: l.id, kind: l.kind, supplier: l.supplier, maker: l.maker, jan: l.jan, code: l.code, name: l.name, jodai: l.jodai, gedai: l.gedai, rate: l.rate, qty: l.qty, place: l.place, at: l.at }));
+    const lines = S.lines.map(l => ({ id: l.id, kind: l.kind, supplier: l.supplier, maker: l.maker, jan: l.jan, code: l.code, name: l.name, jodai: l.jodai, gedai: l.gedai, rate: l.rate, qty: l.qty, place: l.place, at: l.at, fix: !!l.fix, mJodai: l.mJodai ?? null, mGedai: l.mGedai ?? null, fixAt: l.fixAt || 0 }));
     const j = await gas({ action: 'upload', session: S.set.session, device: S.set.device, staff: S.set.staff, lines });
     S.sentAt = startedAt; await kvSet('sentAt', S.sentAt);
     if (manual) toast(`送信しました（${j.received}行）`);
@@ -220,7 +275,7 @@ function searchProducts(q) {
 function productLi(p) {
   const c = countedQty(p);
   return `<li data-pi="${p.i}"><div class="nm"><div>${esc(p.name)}${p.handled ? '<span class="badge b-ok">取扱中</span>' : ''}${c ? `<span class="badge b-blue">数えた ${c}</span>` : ''}</div>
-    <div class="muted">${esc(p.supplier)}${p.maker && p.maker !== p.supplier ? '・' + esc(p.maker) : ''}｜${esc(p.code)}｜${priceLabel(p)}</div></div></li>`;
+    <div class="muted">${esc(p.supplier)}${p.maker && p.maker !== p.supplier ? '・' + esc(p.maker) : ''}｜${esc(p.code)}｜${priceLabel({ ...p, ...effPrice(p) })}</div></div></li>`;
 }
 function showSearch(q) {
   const res = $('#in-res'); if (!res) return;
@@ -231,7 +286,7 @@ function showSearch(q) {
 }
 function lineLi(l) {
   const v = valueOf(l);
-  const kindB = l.kind === 'manual_jodai' ? '<span class="badge">手入力・上代</span>' : l.kind === 'manual_gedai' ? '<span class="badge">手入力・下代</span>' : '';
+  const kindB = l.kind === 'manual_jodai' ? '<span class="badge">手入力・上代</span>' : l.kind === 'manual_gedai' ? '<span class="badge">手入力・下代</span>' : l.fix ? '<span class="badge b-blue">価格修正</span>' : '';
   return `<li data-id="${l.id}"><div class="nm"><div>${esc(l.name)}${kindB}${v.amount == null ? `<span class="badge b-warn">${v.type}</span>` : ''}</div>
     <div class="muted">${esc(l.supplier)}${l.code ? '｜' + esc(l.code) : ''}${l.place ? '｜' + esc(l.place) : ''}${l.upd > S.sentAt ? '｜<span class="warn">未送信</span>' : ''}</div></div>
     <div style="text-align:right"><div class="qty">${l.qty}</div><div class="muted">${v.amount != null ? '¥' + yen(v.amount) : ''}</div></div></li>`;
@@ -258,19 +313,27 @@ function handleCode(raw, fromCamera) {
 /* 数量入力（マスタの商品） */
 function qtyForm(p, fromCamera) {
   const c = countedQty(p);
+  const cur = effPrice(p);
+  const base = { supplier: p.supplier, maker: p.maker, rate: p.rate, jodai: p.jodai, gedai: p.gedai };
   panel(`<h3 style="overflow-wrap:anywhere">${esc(p.name)}</h3>
     <div class="kv"><span>仕入先</span><span>${esc(p.supplier)}${p.maker && p.maker !== p.supplier ? '（' + esc(p.maker) + '）' : ''}</span>
-      <span>品番</span><span>${esc(p.code)}</span><span>JAN</span><span>${esc(p.jan)}</span><span>金額</span><span>${priceLabel(p)}</span>
-      ${c ? `<span>この端末で</span><span><b>${c}</b> 個 数えています（足し算されます）</span>` : ''}</div>
-    <div class="field" style="margin-top:12px"><label>数量</label>${qtyBox(1)}</div>
+      <span>品番</span><span>${esc(p.code)}</span><span>JAN</span><span>${esc(p.jan)}</span>
+      ${c ? `<span>この端末で</span><span><b>${c}</b> 個 数えています（足し算されます）</span>` : ''}
+      ${cur.fix ? `<span>価格</span><span><span class="badge b-blue">この端末で修正済み</span></span>` : ''}</div>
+    ${priceFieldsHtml(cur)}
+    <div class="field" style="margin-top:8px"><label>数量</label>${qtyBox(1)}</div>
     <div class="acts"><button data-x="0">${fromCamera ? '取り消して続ける' : 'やめる'}</button><button class="primary" data-x="1">登録</button></div>`, fromCamera, el => {
+    const getPrice = bindPriceFields(el, base, cur);
     bindQty(el, () => $('[data-x="1"]', el).click());
     $('[data-x="0"]', el).onclick = () => panelDone(fromCamera);
     $('[data-x="1"]', el).onclick = async () => {
       const qty = toNum($('#qty', el).value);
       if (!qty || qty < 0) { toast('数量を入れてください'); return; }
-      await addLine({ kind: 'master', supplier: p.supplier, maker: p.maker, jan: p.jan, code: p.code, name: p.name, jodai: p.jodai, gedai: p.gedai, rate: p.rate, qty });
-      toast(`登録：${p.name.slice(0, 18)} × ${qty}`);
+      const pr = getPrice(); if (pr.error) return toast(pr.error);
+      const changed = pr.jodai !== cur.jodai || pr.gedai !== cur.gedai;
+      const fixAt = changed ? await applyFix(p, pr) : cur.fixAt;
+      await addLine({ kind: 'master', supplier: p.supplier, maker: p.maker, jan: p.jan, code: p.code, name: p.name, jodai: pr.jodai, gedai: pr.gedai, rate: p.rate, mJodai: p.jodai, mGedai: p.gedai, fix: pr.fix, fixAt: pr.fix ? fixAt : 0, qty });
+      toast(`登録：${p.name.slice(0, 18)} × ${qty}${changed ? '（価格を修正）' : ''}`);
       panelDone(fromCamera);
     };
   });
@@ -427,11 +490,13 @@ function editLine(l) {
       <div class="field"><label>商品名</label><input id="el-name" value="${esc(l.name)}"></div>
       <div class="row"><div class="field grow"><label>${isJ ? '上代（税抜）' : '下代'}</label><input id="el-price" inputmode="decimal" value="${isJ ? l.jodai ?? '' : l.gedai ?? ''}"></div>
       ${isJ ? `<div class="field grow"><label>この商品だけの掛率（空欄＝掛率表）</label><input id="el-rate" inputmode="decimal" value="${l.rate ?? ''}" placeholder="${rateFor(l.supplier, l.maker, null) ?? '未設定'}"></div>` : ''}</div>`
-      : `<div style="font-weight:700;overflow-wrap:anywhere">${esc(l.name)}</div><div class="muted">${esc(l.supplier)}｜${esc(l.code)}｜${priceLabel(l)}</div>`}
+      : `<div style="font-weight:700;overflow-wrap:anywhere">${esc(l.name)}</div><div class="muted">${esc(l.supplier)}｜${esc(l.code)}｜JAN ${esc(l.jan)}</div>${priceFieldsHtml(l)}<div class="muted">価格を直すと、この端末の同じ商品の行もすべて直ります。</div>`}
     <div class="field" style="margin-top:10px"><label>売り場</label><input id="el-place" value="${esc(l.place || '')}"></div>
     <div class="field"><label>数量</label>${qtyBox(l.qty)}</div>
     <div class="muted">登録 ${hhmm(l.at)}</div>
     <div class="acts"><button class="danger" data-x="del">削除</button><span class="grow"></span><button data-x="0">やめる</button><button class="primary" data-x="1">保存</button></div>`, el => {
+    const mBase = { supplier: l.supplier, maker: l.maker, rate: l.rate, jodai: l.mJodai !== undefined ? l.mJodai : l.jodai, gedai: l.mGedai !== undefined ? l.mGedai : l.gedai };
+    const getPrice = manual ? null : bindPriceFields(el, mBase, l);
     bindQty(el, () => $('[data-x="1"]', el).click());
     $('[data-x="0"]', el).onclick = closeModal;
     $('[data-x="del"]', el).onclick = async () => { if (!(await confirmBox(`「${esc(l.name)}」× ${l.qty} を削除します。`, '削除', true))) return editLine(l); await removeLine(l); toast('削除しました'); refreshPage(); };
@@ -443,6 +508,11 @@ function editLine(l) {
         if (!name || price == null || !sup) return toast('仕入先・商品名・価格を入れてください');
         l.name = name; l.supplier = sup;
         if (isJ) { l.jodai = price; const r = toNum($('#el-rate', el).value); if (r != null && (r <= 0 || r > 1.5)) return toast('掛率は 0.6 のように入れてください'); l.rate = r; } else l.gedai = price;
+      }
+      if (!manual) {
+        const pr = getPrice(); if (pr.error) return toast(pr.error);
+        if (l.mJodai === undefined) { l.mJodai = mBase.jodai; l.mGedai = mBase.gedai; }
+        if (pr.jodai !== l.jodai || pr.gedai !== l.gedai) await applyFix(l, pr);
       }
       l.qty = qty; l.place = $('#el-place', el).value.trim();
       await saveLine(l); closeModal(); toast('保存しました'); refreshPage();
@@ -468,7 +538,7 @@ function renderSum() {
   $('#p-sum').innerHTML = `<div class="card">
       <h2>この端末の集計</h2>
       <div class="muted">在庫金額（下代合計）</div><div class="total">¥${yen(t.m + t.r + t.h)}</div>
-      <div class="kv" style="font-size:14px;margin-top:4px"><span>内訳：マスタの下代</span><span>¥${yen(t.m)}</span><span>内訳：上代×掛率</span><span>¥${yen(t.r)}</span><span>内訳：手入力の下代</span><span>¥${yen(t.h)}</span></div>
+      <div class="kv" style="font-size:14px;margin-top:4px"><span>内訳：下代（マスタ・修正）</span><span>¥${yen(t.m)}</span><span>内訳：上代×掛率</span><span>¥${yen(t.r)}</span><span>内訳：手入力の下代</span><span>¥${yen(t.h)}</span></div>
       <div class="muted">${S.lines.length}行・${t.qty}点</div>
       ${t.ng.length ? `<div class="warn" style="margin-top:8px">掛率がない・金額がない行が ${t.ng.length} 行あり、金額に入っていません。<button class="small" id="sm-ng">見る</button></div>` : ''}
       <div class="muted" style="margin-top:10px">全部の端末を合わせた金額は、Googleドライブのスプレッドシート「集計」シートで見られます（各端末が送信すると自動で作り直されます）。</div>
@@ -585,8 +655,8 @@ async function importMasterCSV(file) {
 function csvCell(v) { v = String(v ?? ''); return /[",\n\r]/.test(v) ? '"' + v.replace(/"/g, '""') + '"' : v; }
 async function exportCSV() {
   const kindName = { master: 'マスタ', manual_jodai: '手入力・上代', manual_gedai: '手入力・下代' };
-  const head = ['棚卸名', '端末', '担当者', '入力方法', '仕入先', 'メーカー', 'JAN', '品番', '商品名', '上代', '下代', '掛率', '数量', '売り場', '計算方法', '下代金額', '登録日時'];
-  const lines = [head.join(',')].concat(S.lines.map(l => { const v = valueOf(l); return [S.set.session, S.set.device, S.set.staff, kindName[l.kind], l.supplier, l.maker, l.jan, l.code, l.name, l.jodai, l.gedai, v.rate, l.qty, l.place, v.type, v.amount, new Date(l.at).toLocaleString('ja-JP')].map(csvCell).join(','); }));
+  const head = ['棚卸名', '端末', '担当者', '入力方法', '仕入先', 'メーカー', 'JAN', '品番', '商品名', '上代', '下代', '掛率', '数量', '売り場', '計算方法', '下代金額', '登録日時', '価格修正', 'マスタの上代', 'マスタの下代'];
+  const lines = [head.join(',')].concat(S.lines.map(l => { const v = valueOf(l); return [S.set.session, S.set.device, S.set.staff, kindName[l.kind], l.supplier, l.maker, l.jan, l.code, l.name, l.jodai, l.gedai, v.rate, l.qty, l.place, v.type, v.amount, new Date(l.at).toLocaleString('ja-JP'), l.fix ? '○' : '', l.fix ? l.mJodai : '', l.fix ? l.mGedai : ''].map(csvCell).join(','); }));
   const file = new File(['﻿' + lines.join('\r\n')], `棚卸_${S.set.device || '端末'}_${today()}.csv`, { type: 'text/csv' });
   try {
     if (navigator.canShare && navigator.canShare({ files: [file] })) { await navigator.share({ files: [file], title: file.name }); return; }
