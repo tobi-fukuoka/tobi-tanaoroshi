@@ -1,6 +1,6 @@
 // 東美棚卸 — オフラインで動く棚卸アプリ
 'use strict';
-const APP_VERSION = '1.2.0';
+const APP_VERSION = '1.3.0';
 
 /* ===== 小物 ===== */
 const $ = (s, el = document) => el.querySelector(s);
@@ -10,6 +10,9 @@ const yen = n => n == null || n === '' || isNaN(n) ? '' : Math.round(n).toLocale
 const toNum = v => { if (v == null || v === '') return null; const n = Number(String(v).replace(/[,，円¥\s]/g, '').replace(/[０-９．]/g, c => String.fromCharCode(c.charCodeAt(0) - 0xFEE0))); return isFinite(n) ? n : null; };
 const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
 const hhmm = t => { const d = new Date(t); return `${d.getMonth() + 1}/${d.getDate()} ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`; };
+// 検索用：全角半角・大文字小文字・ひらがなカタカナ・ローマ数字（Ⅱ→2）・空白の違いを無視する
+const norm = s => String(s ?? '').replace(/[ⅠⅡⅢⅣⅤ]/g, c => '12345'['ⅠⅡⅢⅣⅤ'.indexOf(c)]).normalize('NFKC').toLowerCase()
+  .replace(/[\u3041-\u3096]/g, c => String.fromCharCode(c.charCodeAt(0) + 0x60)).replace(/\s+/g, '');
 const today = () => { const d = new Date(); return `${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, '0')}${String(d.getDate()).padStart(2, '0')}`; };
 function toast(msg, ms = 2200) { const t = $('#toast'); t.textContent = msg; t.style.display = 'block'; clearTimeout(toast.t); toast.t = setTimeout(() => t.style.display = 'none', ms); }
 function modal(html, bind) { $('#modal-body').innerHTML = html; $('#modal').classList.add('on'); if (bind) bind($('#modal-body')); }
@@ -42,25 +45,38 @@ const S = {
   page: 'input',
   set: { staff: '', device: '', session: '', url: '', pass: '', autoSend: true },
   place: '', lastManual: { kind: 'manual_jodai', supplier: '' },
-  master: null, products: [], byJan: new Map(), suppliers: [],
+  master: null, products: [], byJan: new Map(), suppliers: [], frames: new Map(),
   rates: [], supRate: new Map(), brandRate: new Map(), supFlag: new Map(), brandFlag: new Map(),
   lines: [], sentAt: 0, changedAt: 0, sending: false,
 };
 
 /* ===== 商品マスタ・掛率 ===== */
 function buildMaster() {
-  S.products = []; S.byJan = new Map();
+  S.products = []; S.byJan = new Map(); S.frames = new Map();
   const m = S.master;
   if (m && m.cols && m.rows) {
     const ci = {}; m.cols.forEach((c, i) => ci[c] = i);
     const g = (r, k) => ci[k] != null ? r[ci[k]] : null;
     m.rows.forEach((r, i) => {
       const p = { i, dept: g(r, 'dept') || '', supplier: g(r, 'supplier') || '', maker: g(r, 'maker') || '', jan: String(g(r, 'jan') || ''), code: g(r, 'code') || '', name: g(r, 'name') || '', jodai: g(r, 'jodai'), gedai: g(r, 'gedai'), rate: g(r, 'rate'), handled: !!g(r, 'handled') };
+      p.hay = norm(p.code + ' ' + p.name + ' ' + p.jan + ' ' + p.supplier + ' ' + p.maker);
       S.products.push(p);
+      addFrame(p);
       if (p.jan) { const k = normJan(p.jan); if (!S.byJan.has(k)) S.byJan.set(k, []); S.byJan.get(k).push(p); }
     });
   }
   buildSuppliers();
+}
+// 品番が「商品名｜仕上げ｜サイズ」の形の商品（同志舎の額縁など）は、品番から選べるようにまとめる
+function addFrame(p) {
+  const parts = String(p.code).split('｜');
+  if (parts.length !== 3) return;
+  const [base, finish, size] = parts.map(x => x.trim());
+  const k = p.supplier + '\t' + base;
+  let g = S.frames.get(k);
+  if (!g) { g = { key: k, supplier: p.supplier, base, hay: norm(base), cats: [], items: [] }; S.frames.set(k, g); }
+  if (p.maker && !g.cats.includes(p.maker)) g.cats.push(p.maker);
+  g.items.push({ p, finish, size });
 }
 function buildRates() {
   S.supRate = new Map(); S.brandRate = new Map(); S.supFlag = new Map(); S.brandFlag = new Map();
@@ -236,6 +252,7 @@ function renderInput() {
     <div class="card">
       <div class="field"><label>売り場（任意・続けて同じ場所を使います）</label><input id="in-place" value="${esc(S.place)}" placeholder="例：2階 油絵具の棚"></div>
       <button class="primary big" id="in-scan">📷 バーコードを読む</button>
+      ${S.frames.size ? `<button class="big" id="in-frame" style="margin-top:8px">🖼 額縁を品番から選ぶ</button>` : ''}
       <div class="row" style="margin-top:10px">
         <input id="in-q" class="grow" placeholder="JAN・品番・商品名で探す" enterkeyhint="search" autocomplete="off">
       </div>
@@ -246,6 +263,7 @@ function renderInput() {
     ${recent.length ? `<div class="card"><h2>最近の登録</h2><ul class="list">${recent.map(l => lineLi(l)).join('')}</ul></div>` : ''}`;
   $('#in-place').onchange = e => { S.place = e.target.value.trim(); kvSet('place', S.place); };
   $('#in-scan').onclick = openScanner;
+  if ($('#in-frame')) $('#in-frame').onclick = () => framePicker();
   $('#in-manual').onclick = () => manualForm({});
   const q = $('#in-q');
   let tm;
@@ -263,11 +281,10 @@ function searchProducts(q) {
   q = q.trim().toLowerCase(); if (!q) return [];
   const jan = normJan(q);
   if (/^\d{8,14}$/.test(q) && S.byJan.has(jan)) return S.byJan.get(jan);
-  const words = q.split(/\s+/);
+  const words = q.split(/\s+/).map(norm).filter(Boolean);
   const out = [];
   for (const p of S.products) {
-    const hay = (p.code + ' ' + p.name + ' ' + p.jan + ' ' + p.supplier + ' ' + p.maker).toLowerCase();
-    if (words.every(w => hay.includes(w))) { out.push(p); if (out.length >= 300) break; }
+    if (words.every(w => p.hay.includes(w))) { out.push(p); if (out.length >= 300) break; }
   }
   out.sort((a, b) => (b.handled - a.handled));
   return out.slice(0, 60);
@@ -311,7 +328,7 @@ function handleCode(raw, fromCamera) {
 }
 
 /* 数量入力（マスタの商品） */
-function qtyForm(p, fromCamera) {
+function qtyForm(p, fromCamera, after) {
   const c = countedQty(p);
   const cur = effPrice(p);
   const base = { supplier: p.supplier, maker: p.maker, rate: p.rate, jodai: p.jodai, gedai: p.gedai };
@@ -325,7 +342,8 @@ function qtyForm(p, fromCamera) {
     <div class="acts"><button data-x="0">${fromCamera ? '取り消して続ける' : 'やめる'}</button><button class="primary" data-x="1">登録</button></div>`, fromCamera, el => {
     const getPrice = bindPriceFields(el, base, cur);
     bindQty(el, () => $('[data-x="1"]', el).click());
-    $('[data-x="0"]', el).onclick = () => panelDone(fromCamera);
+    const done = () => after ? after() : panelDone(fromCamera);
+    $('[data-x="0"]', el).onclick = done;
     $('[data-x="1"]', el).onclick = async () => {
       const qty = toNum($('#qty', el).value);
       if (!qty || qty < 0) { toast('数量を入れてください'); return; }
@@ -334,7 +352,7 @@ function qtyForm(p, fromCamera) {
       const fixAt = changed ? await applyFix(p, pr) : cur.fixAt;
       await addLine({ kind: 'master', supplier: p.supplier, maker: p.maker, jan: p.jan, code: p.code, name: p.name, jodai: pr.jodai, gedai: pr.gedai, rate: p.rate, mJodai: p.jodai, mGedai: p.gedai, fix: pr.fix, fixAt: pr.fix ? fixAt : 0, qty });
       toast(`登録：${p.name.slice(0, 18)} × ${qty}${changed ? '（価格を修正）' : ''}`);
-      panelDone(fromCamera);
+      done();
     };
   });
 }
@@ -345,6 +363,57 @@ function bindQty(el, onEnter) {
   q.onkeydown = e => { if (e.key === 'Enter') { e.preventDefault(); onEnter(); } };
   q.onfocus = () => q.select();
   setTimeout(() => { q.focus(); q.select(); }, 50);
+}
+
+/* 額縁を品番から選ぶ（商品名 → 仕上げ → サイズ → 数量） */
+let frameQ = '';
+const frameCount = g => g.items.reduce((a, it) => a + countedQty(it.p), 0);
+function framePicker() {
+  modal(`<h3>額縁を品番から選ぶ</h3>
+    <input id="fp-q" placeholder="品番（商品名）の一部　例：アテネ、ろーと、L型" value="${esc(frameQ)}" autocomplete="off" enterkeyhint="search">
+    <div class="muted" style="margin-top:4px">ひらがな・カタカナ、Ⅱ と 2 の違いは気にしなくて大丈夫です。</div>
+    <ul class="list" id="fp-res" style="margin-top:6px"></ul>
+    <div class="acts"><button data-x="0">閉じる</button></div>`, el => {
+    const q = $('#fp-q', el);
+    const draw = () => {
+      frameQ = q.value;
+      const words = q.value.split(/\s+/).map(norm).filter(Boolean);
+      const gs = [...S.frames.values()].filter(g => words.every(w => g.hay.includes(w) || norm(g.supplier).includes(w)))
+        .sort((a, b) => (frameCount(b) > 0) - (frameCount(a) > 0) || a.base.localeCompare(b.base, 'ja'));
+      $('#fp-res', el).innerHTML = gs.length ? gs.slice(0, 80).map(g => { const c = frameCount(g); return `<li data-k="${esc(g.key)}"><div class="nm"><div>${esc(g.base)}${c ? `<span class="badge b-blue">数えた ${c}</span>` : ''}</div>
+        <div class="muted">${esc(g.supplier)}｜${g.cats.map(esc).join('・')}｜${g.items.length}種類</div></div><div class="muted">›</div></li>`; }).join('')
+        : '<li class="muted">見つかりません</li>';
+      $$('li[data-k]', el).forEach(li => li.onclick = () => frameDetail(S.frames.get(li.dataset.k)));
+    };
+    q.oninput = draw; draw();
+    setTimeout(() => { q.focus(); q.select(); }, 60);
+    $('[data-x="0"]', el).onclick = () => { closeModal(); if (S.page === 'input') renderInput(); };
+  });
+}
+function frameDetail(g, finish) {
+  const finishes = [...new Set(g.items.map(it => it.finish))];
+  if (!finishes.includes(finish)) finish = finishes.length === 1 ? finishes[0] : null;
+  const fCount = f => g.items.filter(it => it.finish === f).reduce((a, it) => a + countedQty(it.p), 0);
+  let sizesHtml = '<div class="muted">仕上げを選んでください</div>';
+  if (finish) {
+    const items = g.items.filter(it => it.finish === finish);
+    const cats = [...new Set(items.map(it => it.p.maker))];
+    sizesHtml = cats.map(cat => `${cats.length > 1 ? `<div class="muted" style="margin:8px 0 4px">${esc(cat || 'その他')}</div>` : ''}<div class="grid">${items.filter(it => it.p.maker === cat).map(it => {
+      const c = countedQty(it.p); const pr = effPrice(it.p);
+      return `<button data-pi="${it.p.i}" class="${c ? 'counted' : ''}"><b>${esc(it.size)}</b><span>${pr.jodai != null ? '¥' + yen(pr.jodai) : ''}</span>${c ? `<span class="badge b-blue">${c}</span>` : ''}</button>`;
+    }).join('')}</div>`).join('');
+  }
+  modal(`<h3>${esc(g.base)}<span class="badge">${esc(g.supplier)}</span></h3>
+    <div class="muted" style="margin-bottom:4px">仕上げ</div>
+    <div class="chips">${finishes.map(f => { const c = fCount(f); return `<button data-f="${esc(f)}" class="${f === finish ? 'on' : ''}">${esc(f)}${c ? `（${c}）` : ''}</button>`; }).join('')}</div>
+    <div class="muted" style="margin:12px 0 4px">サイズ（上代・税抜）</div>
+    ${sizesHtml}
+    <div class="acts"><button data-x="back">‹ 品番を選び直す</button><button data-x="0">閉じる</button></div>`, el => {
+    $$('[data-f]', el).forEach(b => b.onclick = () => frameDetail(g, b.dataset.f));
+    $$('[data-pi]', el).forEach(b => b.onclick = () => qtyForm(S.products[+b.dataset.pi], false, () => frameDetail(g, finish)));
+    $('[data-x="back"]', el).onclick = () => framePicker();
+    $('[data-x="0"]', el).onclick = () => { closeModal(); if (S.page === 'input') renderInput(); };
+  });
 }
 
 /* 手入力 */

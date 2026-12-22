@@ -78,6 +78,14 @@ td.num, th.num { text-align: right; white-space: nowrap; }
 .kv { display: grid; grid-template-columns: auto 1fr; gap: 2px 12px; font-size: 14px; }
 .kv span:nth-child(odd) { color: var(--sub); }
 .page { display: none; }
+.chips { display: flex; flex-wrap: wrap; gap: 6px; }
+.chips button { padding: 7px 12px; font-size: 15px; }
+.chips button.on { background: var(--g); border-color: var(--g); color: #fff; font-weight: 700; }
+.grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(92px, 1fr)); gap: 6px; }
+.grid button { padding: 8px 4px; display: flex; flex-direction: column; align-items: center; gap: 1px; line-height: 1.25; }
+.grid button b { font-size: 16px; overflow-wrap: anywhere; }
+.grid button span { font-size: 12px; color: var(--sub); }
+.grid button.counted { border-color: var(--blue); background: #f2f7fd; }
 .page.on { display: block; }
 </style>
 </head>
