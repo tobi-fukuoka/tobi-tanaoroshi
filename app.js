@@ -1,6 +1,6 @@
 // 東美棚卸 — オフラインで動く棚卸アプリ
 'use strict';
-const APP_VERSION = '1.3.0';
+const APP_VERSION = '1.4.0';
 
 /* ===== 小物 ===== */
 const $ = (s, el = document) => el.querySelector(s);
@@ -47,7 +47,7 @@ const S = {
   place: '', lastManual: { kind: 'manual_jodai', supplier: '' },
   master: null, products: [], byJan: new Map(), suppliers: [], frames: new Map(),
   rates: [], supRate: new Map(), brandRate: new Map(), supFlag: new Map(), brandFlag: new Map(),
-  lines: [], sentAt: 0, changedAt: 0, sending: false,
+  camId: '', lines: [], sentAt: 0, changedAt: 0, sending: false,
 };
 
 /* ===== 商品マスタ・掛率 ===== */
@@ -477,39 +477,128 @@ function manualForm(pre) {
 
 /* ===== カメラ ===== */
 let scan = null;
+// 背面カメラの一覧（Galaxyなどは背面に複数カメラがあり、ピントの合わない広角が選ばれることがある）
+async function backCameras() {
+  try {
+    const ds = (await navigator.mediaDevices.enumerateDevices()).filter(d => d.kind === 'videoinput');
+    const back = ds.filter(d => !/front|user|前面|フロント/i.test(d.label));
+    return back.length ? back : ds;
+  } catch (e) { return []; }
+}
+function defaultCamera(cams) {
+  const saved = cams.find(c => c.deviceId === S.camId);
+  if (saved) return saved;
+  // Android（Galaxyなど）は「camera2 0」がふつうの（ピントが合う）メインカメラ
+  return cams.find(c => /camera2 0\b/.test(c.label)) || null;
+}
 async function openScanner() {
-  modal(`<h3>バーコード読取</h3><video id="scanv" playsinline muted autoplay></video>
-    <div id="scanmsg" class="muted" style="margin-top:6px">バーコードをカメラに向けてください</div>
+  modal(`<h3>バーコード読取</h3>
+    <div style="position:relative"><video id="scanv" playsinline muted autoplay></video>
+      <div id="scanfocus" style="position:absolute;inset:0;display:flex;align-items:center;justify-content:center;pointer-events:none;color:#fff;font-size:13px;text-shadow:0 0 3px #000"></div></div>
+    <div class="row" id="scantools" style="margin-top:8px;flex-wrap:wrap"></div>
+    <div id="scanmsg" class="muted" style="margin-top:6px">バーコードをカメラに向けてください（15〜20cmくらい離すとピントが合いやすいです）</div>
     <div id="scanpanel"></div>
     <div class="acts" id="scanacts"><button class="primary" data-x="close">終わる</button></div>`, el => $('[data-x="close"]', el).onclick = stopScanner);
-  const video = $('#scanv');
-  let last = '', lastAt = 0;
-  const onCode = code => {
-    if (!scan || scan.paused) return;
-    const now = Date.now(); if (code === last && now - lastAt < 2500) return; last = code; lastAt = now;
-    beep(); scan.paused = true; handleCode(code, true);
-  };
+  scan = { paused: false, last: '', lastAt: 0 };
+  await startCamera();
+}
+function onScanCode(code) {
+  if (!scan || scan.paused) return;
+  const now = Date.now(); if (code === scan.last && now - scan.lastAt < 2500) return; scan.last = code; scan.lastAt = now;
+  beep(); scan.paused = true; handleCode(code, true);
+}
+function stopStream() {
+  if (!scan) return;
+  try { scan.reader?.reset(); } catch (e) { }
+  scan.reader = null;
+  scan.stream?.getTracks().forEach(t => t.stop());
+  scan.stream = null; scan.gen = (scan.gen || 0) + 1;
+}
+async function startCamera(deviceId) {
+  const video = $('#scanv'); if (!video || !scan) return;
+  stopStream();
+  const gen = scan.gen;
+  const size = { width: { ideal: 1920 }, height: { ideal: 1080 } };
   try {
-    const stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment', width: { ideal: 1280 } }, audio: false });
+    let cams = await backCameras();
+    let cam = deviceId ? cams.find(c => c.deviceId === deviceId) : defaultCamera(cams);
+    const want = cam ? { deviceId: { exact: cam.deviceId }, ...size } : { facingMode: 'environment', ...size };
+    let stream;
+    try { stream = await navigator.mediaDevices.getUserMedia({ video: want, audio: false }); }
+    catch (e) { stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' }, audio: false }); }
+    if (!scan || gen !== scan.gen) { stream.getTracks().forEach(t => t.stop()); return; }
+    scan.stream = stream;
     video.srcObject = stream; await video.play();
-    scan = { stream, paused: false };
+    const track = stream.getVideoTracks()[0];
+    // 許可のあとはカメラ名が読めるので、もう一度一覧を取り直す
+    cams = await backCameras();
+    scan.cams = cams;
+    scan.camId = track.getSettings?.().deviceId || cam?.deviceId || '';
+    // ピントを自動で合わせ続ける
+    const caps = track.getCapabilities ? track.getCapabilities() : {};
+    scan.caps = caps; scan.track = track; scan.torch = false;
+    if (caps.focusMode && caps.focusMode.includes('continuous')) { try { await track.applyConstraints({ advanced: [{ focusMode: 'continuous' }] }); } catch (e) { } }
+    renderScanTools();
+    // 読み取り
     if ('BarcodeDetector' in window) {
       const det = new BarcodeDetector({ formats: ['ean_13', 'ean_8', 'upc_a', 'upc_e', 'code_128'] });
-      const loop = async () => { if (!scan) return; if (!scan.paused) { try { const r = await det.detect(video); if (r[0]) onCode(r[0].rawValue); } catch (e) { } } setTimeout(loop, 200); };
+      const loop = async () => { if (!scan || gen !== scan.gen) return; if (!scan.paused) { try { const r = await det.detect(video); if (r[0]) onScanCode(r[0].rawValue); } catch (e) { } } setTimeout(loop, 150); };
       loop();
     } else if (window.ZXing) {
       const hints = new Map(); const F = ZXing.BarcodeFormat;
       hints.set(ZXing.DecodeHintType.POSSIBLE_FORMATS, [F.EAN_13, F.EAN_8, F.UPC_A, F.UPC_E, F.CODE_128]);
-      const reader = new ZXing.BrowserMultiFormatReader(hints, 250);
+      hints.set(ZXing.DecodeHintType.TRY_HARDER, true);
+      const reader = new ZXing.BrowserMultiFormatReader(hints, 200);
       scan.reader = reader;
-      reader.decodeFromStream(stream, video, res => { if (res) onCode(res.getText()); });
+      reader.decodeFromStream(stream, video, res => { if (res && scan && gen === scan.gen) onScanCode(res.getText()); });
     } else $('#scanmsg').textContent = 'この端末ではバーコード読取が使えません';
   } catch (e) {
-    $('#scanmsg').innerHTML = `<span class="err">カメラを起動できませんでした（${esc(e.name || e.message)}）。カメラの使用を許可してください。</span>`;
+    const m = $('#scanmsg'); if (m) m.innerHTML = `<span class="err">カメラを起動できませんでした（${esc(e.name || e.message)}）。カメラの使用を許可してください。</span>`;
   }
 }
+// カメラ切替・ライト・ズーム・タップでピント合わせ
+function renderScanTools() {
+  const box = $('#scantools'); if (!box || !scan) return;
+  const caps = scan.caps || {}, cams = scan.cams || [];
+  const idx = Math.max(0, cams.findIndex(c => c.deviceId === scan.camId));
+  const parts = [];
+  if (cams.length > 1) parts.push(`<button class="small" id="sc-cam">📷 カメラ切替（${idx + 1}/${cams.length}）</button>`);
+  if (caps.torch) parts.push(`<button class="small" id="sc-torch">${scan.torch ? '💡 ライトを消す' : '💡 ライト'}</button>`);
+  if (caps.zoom && caps.zoom.max > caps.zoom.min) {
+    const cur = scan.track.getSettings?.().zoom ?? caps.zoom.min;
+    parts.push(`<label class="row grow" style="min-width:160px;font-size:13px;color:var(--sub)">ズーム<input type="range" id="sc-zoom" min="${caps.zoom.min}" max="${Math.min(caps.zoom.max, 8)}" step="${caps.zoom.step || 0.1}" value="${cur}" style="padding:0"></label>`);
+  }
+  box.innerHTML = parts.join('');
+  const canFocus = caps.focusMode && (caps.focusMode.includes('single-shot') || caps.focusMode.includes('manual'));
+  if (canFocus) $('#scanmsg').textContent = 'ぼやけるときは映像をタップするとピントを合わせ直します';
+  $('#sc-cam')?.addEventListener('click', async () => {
+    const next = cams[(idx + 1) % cams.length];
+    S.camId = next.deviceId; kvSet('camId', S.camId);
+    toast(`カメラ ${(idx + 1) % cams.length + 1} に切り替えます`);
+    await startCamera(next.deviceId);
+  });
+  $('#sc-torch')?.addEventListener('click', async () => {
+    try { scan.torch = !scan.torch; await scan.track.applyConstraints({ advanced: [{ torch: scan.torch }] }); } catch (e) { scan.torch = false; toast('ライトを使えませんでした'); }
+    renderScanTools();
+  });
+  $('#sc-zoom')?.addEventListener('input', e => { scan.track.applyConstraints({ advanced: [{ zoom: +e.target.value }] }).catch(() => { }); });
+  const video = $('#scanv');
+  video.onclick = async ev => {
+    if (!scan?.track || !canFocus) return;
+    const r = video.getBoundingClientRect();
+    const pt = { x: (ev.clientX - r.left) / r.width, y: (ev.clientY - r.top) / r.height };
+    const f = $('#scanfocus'); f.textContent = 'ピント合わせ中…';
+    try {
+      const adv = { focusMode: caps.focusMode.includes('single-shot') ? 'single-shot' : 'continuous' };
+      if (caps.pointsOfInterest !== undefined) adv.pointsOfInterest = [pt];
+      await scan.track.applyConstraints({ advanced: [adv] });
+      setTimeout(() => { scan?.track?.applyConstraints({ advanced: [{ focusMode: 'continuous' }] }).catch(() => { }); }, 1500);
+    } catch (e) { }
+    setTimeout(() => { if (f) f.textContent = ''; }, 1200);
+  };
+}
 function stopScanner() {
-  if (scan) { try { scan.reader?.reset(); } catch (e) { } scan.stream?.getTracks().forEach(t => t.stop()); scan = null; }
+  stopStream(); scan = null;
   closeModal();
   if (S.page === 'input') renderInput();
 }
@@ -740,6 +829,7 @@ async function exportCSV() {
   S.place = await kvGet('place', '');
   S.lastManual = await kvGet('lastManual', S.lastManual);
   S.sentAt = await kvGet('sentAt', 0);
+  S.camId = await kvGet('camId', '');
   S.changedAt = await kvGet('changedAt', 0);
   S.rates = await kvGet('rates', []);
   S.master = await kvGet('master', null);
