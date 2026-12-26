@@ -1,6 +1,6 @@
 // 東美棚卸 — オフラインで動く棚卸アプリ
 'use strict';
-const APP_VERSION = '1.4.0';
+const APP_VERSION = '1.4.1';
 
 /* ===== 小物 ===== */
 const $ = (s, el = document) => el.querySelector(s);
@@ -518,10 +518,12 @@ async function startCamera(deviceId) {
   const video = $('#scanv'); if (!video || !scan) return;
   stopStream();
   const gen = scan.gen;
-  const size = { width: { ideal: 1920 }, height: { ideal: 1080 } };
+  // Android（標準の読み取り機能あり）は高解像度。iPhone・iPad（ZXingで読む）は重くならないよう以前と同じ解像度
+  const native = 'BarcodeDetector' in window;
+  const size = native ? { width: { ideal: 1920 }, height: { ideal: 1080 } } : { width: { ideal: 1280 } };
   try {
     let cams = await backCameras();
-    let cam = deviceId ? cams.find(c => c.deviceId === deviceId) : defaultCamera(cams);
+    let cam = !native ? null : deviceId ? cams.find(c => c.deviceId === deviceId) : defaultCamera(cams);
     const want = cam ? { deviceId: { exact: cam.deviceId }, ...size } : { facingMode: 'environment', ...size };
     let stream;
     try { stream = await navigator.mediaDevices.getUserMedia({ video: want, audio: false }); }
@@ -537,7 +539,7 @@ async function startCamera(deviceId) {
     // ピントを自動で合わせ続ける
     const caps = track.getCapabilities ? track.getCapabilities() : {};
     scan.caps = caps; scan.track = track; scan.torch = false;
-    if (caps.focusMode && caps.focusMode.includes('continuous')) { try { await track.applyConstraints({ advanced: [{ focusMode: 'continuous' }] }); } catch (e) { } }
+    if (native && caps.focusMode && caps.focusMode.includes('continuous')) { try { await track.applyConstraints({ advanced: [{ focusMode: 'continuous' }] }); } catch (e) { } }
     renderScanTools();
     // 読み取り
     if ('BarcodeDetector' in window) {
@@ -547,8 +549,7 @@ async function startCamera(deviceId) {
     } else if (window.ZXing) {
       const hints = new Map(); const F = ZXing.BarcodeFormat;
       hints.set(ZXing.DecodeHintType.POSSIBLE_FORMATS, [F.EAN_13, F.EAN_8, F.UPC_A, F.UPC_E, F.CODE_128]);
-      hints.set(ZXing.DecodeHintType.TRY_HARDER, true);
-      const reader = new ZXing.BrowserMultiFormatReader(hints, 200);
+      const reader = new ZXing.BrowserMultiFormatReader(hints, 250);
       scan.reader = reader;
       reader.decodeFromStream(stream, video, res => { if (res && scan && gen === scan.gen) onScanCode(res.getText()); });
     } else $('#scanmsg').textContent = 'この端末ではバーコード読取が使えません';
@@ -562,14 +563,14 @@ function renderScanTools() {
   const caps = scan.caps || {}, cams = scan.cams || [];
   const idx = Math.max(0, cams.findIndex(c => c.deviceId === scan.camId));
   const parts = [];
-  if (cams.length > 1) parts.push(`<button class="small" id="sc-cam">📷 カメラ切替（${idx + 1}/${cams.length}）</button>`);
+  if (cams.length > 1 && 'BarcodeDetector' in window) parts.push(`<button class="small" id="sc-cam">📷 カメラ切替（${idx + 1}/${cams.length}）</button>`);
   if (caps.torch) parts.push(`<button class="small" id="sc-torch">${scan.torch ? '💡 ライトを消す' : '💡 ライト'}</button>`);
   if (caps.zoom && caps.zoom.max > caps.zoom.min) {
     const cur = scan.track.getSettings?.().zoom ?? caps.zoom.min;
     parts.push(`<label class="row grow" style="min-width:160px;font-size:13px;color:var(--sub)">ズーム<input type="range" id="sc-zoom" min="${caps.zoom.min}" max="${Math.min(caps.zoom.max, 8)}" step="${caps.zoom.step || 0.1}" value="${cur}" style="padding:0"></label>`);
   }
   box.innerHTML = parts.join('');
-  const canFocus = caps.focusMode && (caps.focusMode.includes('single-shot') || caps.focusMode.includes('manual'));
+  const canFocus = ('BarcodeDetector' in window) && caps.focusMode && (caps.focusMode.includes('single-shot') || caps.focusMode.includes('manual'));
   if (canFocus) $('#scanmsg').textContent = 'ぼやけるときは映像をタップするとピントを合わせ直します';
   $('#sc-cam')?.addEventListener('click', async () => {
     const next = cams[(idx + 1) % cams.length];
