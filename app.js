@@ -1,6 +1,6 @@
 // 東美棚卸 — オフラインで動く棚卸アプリ
 'use strict';
-const APP_VERSION = '1.4.1';
+const APP_VERSION = '1.5.0';
 
 /* ===== 小物 ===== */
 const $ = (s, el = document) => el.querySelector(s);
@@ -47,7 +47,7 @@ const S = {
   place: '', lastManual: { kind: 'manual_jodai', supplier: '' },
   master: null, products: [], byJan: new Map(), suppliers: [], frames: new Map(),
   rates: [], supRate: new Map(), brandRate: new Map(), supFlag: new Map(), brandFlag: new Map(),
-  camId: '', lines: [], sentAt: 0, changedAt: 0, sending: false,
+  camId: '', rollLens: {}, lines: [], sentAt: 0, changedAt: 0, sending: false,
 };
 
 /* ===== 商品マスタ・掛率 ===== */
@@ -188,7 +188,7 @@ async function addLine(l) {
 async function saveLine(l) { l.upd = Date.now(); await linePut(l); markChanged(); }
 async function removeLine(l) { S.lines = S.lines.filter(x => x.id !== l.id); await lineDel(l.id); markChanged(); }
 function markChanged() { S.changedAt = Date.now(); kvSet('changedAt', S.changedAt); renderHeader(); scheduleSend(); }
-const countedQty = p => S.lines.filter(l => l.kind === 'master' && l.supplier === p.supplier && l.jan === p.jan && l.code === p.code && l.name === p.name).reduce((a, l) => a + l.qty, 0);
+const countedQty = p => Math.round(S.lines.filter(l => l.kind === 'master' && l.supplier === p.supplier && l.jan === p.jan && l.code === p.code && l.name === p.name).reduce((a, l) => a + l.qty, 0) * 100) / 100;
 
 /* ===== 送信 ===== */
 let sendTimer = null;
@@ -212,7 +212,7 @@ async function sendAll(manual) {
   S.sending = true; renderHeader();
   const startedAt = Date.now();
   try {
-    const lines = S.lines.map(l => ({ id: l.id, kind: l.kind, supplier: l.supplier, maker: l.maker, jan: l.jan, code: l.code, name: l.name, jodai: l.jodai, gedai: l.gedai, rate: l.rate, qty: l.qty, place: l.place, at: l.at, fix: !!l.fix, mJodai: l.mJodai ?? null, mGedai: l.mGedai ?? null, fixAt: l.fixAt || 0 }));
+    const lines = S.lines.map(l => ({ id: l.id, kind: l.kind, supplier: l.supplier, maker: l.maker, jan: l.jan, code: l.code, name: l.name, jodai: l.jodai, gedai: l.gedai, rate: l.rate, qty: l.qty, place: l.place, at: l.at, fix: !!l.fix, mJodai: l.mJodai ?? null, mGedai: l.mGedai ?? null, fixAt: l.fixAt || 0, note: l.note || '' }));
     const j = await gas({ action: 'upload', session: S.set.session, device: S.set.device, staff: S.set.staff, lines });
     S.sentAt = startedAt; await kvSet('sentAt', S.sentAt);
     if (manual) toast(`送信しました（${j.received}行）`);
@@ -305,8 +305,8 @@ function lineLi(l) {
   const v = valueOf(l);
   const kindB = l.kind === 'manual_jodai' ? '<span class="badge">手入力・上代</span>' : l.kind === 'manual_gedai' ? '<span class="badge">手入力・下代</span>' : l.fix ? '<span class="badge b-blue">価格修正</span>' : '';
   return `<li data-id="${l.id}"><div class="nm"><div>${esc(l.name)}${kindB}${v.amount == null ? `<span class="badge b-warn">${v.type}</span>` : ''}</div>
-    <div class="muted">${esc(l.supplier)}${l.code ? '｜' + esc(l.code) : ''}${l.place ? '｜' + esc(l.place) : ''}${l.upd > S.sentAt ? '｜<span class="warn">未送信</span>' : ''}</div></div>
-    <div style="text-align:right"><div class="qty">${l.qty}</div><div class="muted">${v.amount != null ? '¥' + yen(v.amount) : ''}</div></div></li>`;
+    <div class="muted">${esc(l.supplier)}${l.code ? '｜' + esc(l.code) : ''}${l.place ? '｜' + esc(l.place) : ''}${l.upd > S.sentAt ? '｜<span class="warn">未送信</span>' : ''}</div>${l.note ? `<div class="muted">📝 ${esc(l.note)}</div>` : ''}</div>
+    <div style="text-align:right"><div class="qty">${fmtQty(l.qty)}</div><div class="muted">${v.amount != null ? '¥' + yen(v.amount) : ''}</div></div></li>`;
 }
 function handleCode(raw, fromCamera) {
   const jan = normJan(raw);
@@ -341,33 +341,83 @@ function qtyForm(p, fromCamera, after) {
     <div class="field" style="margin-top:8px"><label>数量</label>${qtyBox(1)}</div>
     <div class="acts"><button data-x="0">${fromCamera ? '取り消して続ける' : 'やめる'}</button><button class="primary" data-x="1">登録</button></div>`, fromCamera, el => {
     const getPrice = bindPriceFields(el, base, cur);
-    bindQty(el, () => $('[data-x="1"]', el).click());
+    const getQ = bindQty(el, () => $('[data-x="1"]', el).click(), { rollKey: pkey(p) });
     const done = () => after ? after() : panelDone(fromCamera);
     $('[data-x="0"]', el).onclick = done;
     $('[data-x="1"]', el).onclick = async () => {
-      const qty = toNum($('#qty', el).value);
+      const { qty, note } = getQ();
       if (!qty || qty < 0) { toast('数量を入れてください'); return; }
       const pr = getPrice(); if (pr.error) return toast(pr.error);
       const changed = pr.jodai !== cur.jodai || pr.gedai !== cur.gedai;
       const fixAt = changed ? await applyFix(p, pr) : cur.fixAt;
-      await addLine({ kind: 'master', supplier: p.supplier, maker: p.maker, jan: p.jan, code: p.code, name: p.name, jodai: pr.jodai, gedai: pr.gedai, rate: p.rate, mJodai: p.jodai, mGedai: p.gedai, fix: pr.fix, fixAt: pr.fix ? fixAt : 0, qty });
-      toast(`登録：${p.name.slice(0, 18)} × ${qty}${changed ? '（価格を修正）' : ''}`);
+      await addLine({ kind: 'master', supplier: p.supplier, maker: p.maker, jan: p.jan, code: p.code, name: p.name, jodai: pr.jodai, gedai: pr.gedai, rate: p.rate, mJodai: p.jodai, mGedai: p.gedai, fix: pr.fix, fixAt: pr.fix ? fixAt : 0, qty, note });
+      toast(`登録：${p.name.slice(0, 18)} × ${fmtQty(qty)}${changed ? '（価格を修正）' : ''}`);
       done();
     };
   });
 }
-function qtyBox(v) { return `<div class="qtybox"><button type="button" data-q="-1">−</button><input id="qty" inputmode="decimal" value="${v}" enterkeyhint="done"><button type="button" data-q="1">＋</button></div>`; }
-function bindQty(el, onEnter) {
-  const q = $('#qty', el);
-  $$('[data-q]', el).forEach(b => b.onclick = () => { const n = (toNum(q.value) || 0) + +b.dataset.q; q.value = Math.max(0, n); });
+// 数量：分数（1/3、2 1/3）や小数も入れられる
+function toQty(v) {
+  let t = String(v ?? '').trim().replace(/[０-９．／＋]/g, c => String.fromCharCode(c.charCodeAt(0) - 0xFEE0)).replace(/\s+/g, ' ');
+  if (!t) return null;
+  let m = t.match(/^(\d+(?:\.\d+)?)?\s*\+?\s*(\d+)\/(\d+)$/);
+  if (m) { const f = +m[3] ? +m[2] / +m[3] : 0; return Math.round(((m[1] ? +m[1] : 0) + f) * 10000) / 10000; }
+  const n = toNum(t); return n == null ? null : Math.round(n * 10000) / 10000;
+}
+const fmtQty = q => q == null ? '' : String(Math.round(q * 100) / 100);
+const FRACS = [['1/4', 1 / 4], ['1/3', 1 / 3], ['1/2', 1 / 2], ['2/3', 2 / 3], ['3/4', 3 / 4]];
+function qtyBox(v, note = '') {
+  return `<div class="qtybox"><button type="button" data-q="-1">−</button><input id="qty" inputmode="decimal" value="${fmtQty(v)}" enterkeyhint="done"><button type="button" data-q="1">＋</button></div>
+    <div class="row" style="margin-top:6px;flex-wrap:wrap;gap:6px"><span class="muted">使いかけ</span>${FRACS.map(([l]) => `<button type="button" class="small" data-fr="${l}">${l}</button>`).join('')}<button type="button" class="small" id="q-lenbtn">📏 残りの長さで</button></div>
+    <div id="q-len" class="hit" style="display:none;margin-top:8px">
+      <div class="row"><div class="field grow"><label>未開封の数</label><input id="ql-n" inputmode="decimal" value="0"></div>
+      <div class="field grow"><label>1巻の長さ（m）</label><input id="ql-roll" inputmode="decimal"></div>
+      <div class="field grow"><label>残りの長さ（m）</label><input id="ql-rem" inputmode="decimal"></div></div>
+      <div class="muted" id="ql-out">1巻の長さと残りの長さを入れてください</div>
+    </div>
+    <div class="field" style="margin-top:8px"><label>メモ（任意。使いかけの分は自動で入ります）</label><input id="qnote" value="${esc(note)}"></div>`;
+}
+// opts.rollKey：1巻の長さを覚えておく商品のキー
+function bindQty(el, onEnter, opts = {}) {
+  const q = $('#qty', el), noteEl = $('#qnote', el);
+  let touched = false, autoNote = false, roll = null, exact = null;
+  const setNote = t => { if (noteEl.value && !autoNote) return; noteEl.value = t; autoNote = true; };
+  $$('[data-q]', el).forEach(b => b.onclick = () => { const n = (exact ?? toQty(q.value) ?? 0) + +b.dataset.q; exact = exact != null ? Math.max(0, n) : null; q.value = fmtQty(Math.max(0, n)); touched = true; if (autoNote) { noteEl.value = ''; autoNote = false; } });
+  q.oninput = () => { touched = true; exact = null; if (autoNote) { noteEl.value = ''; autoNote = false; } };
+  noteEl.oninput = () => { autoNote = false; };
+  $$('[data-fr]', el).forEach(b => b.onclick = () => {
+    const f = FRACS.find(x => x[0] === b.dataset.fr);
+    const whole = touched ? Math.floor(toQty(q.value) || 0) : 0;
+    exact = whole + f[1]; q.value = fmtQty(exact); touched = true;
+    setNote(whole ? `${whole}個＋使いかけ${f[0]}` : `使いかけ${f[0]}`);
+  });
+  const lenBox = $('#q-len', el);
+  const rollSaved = opts.rollKey ? S.rollLens[opts.rollKey] : null;
+  if (rollSaved) $('#ql-roll', el).value = rollSaved;
+  const calcLen = () => {
+    const n = toQty($('#ql-n', el).value) || 0, r = toNum($('#ql-roll', el).value), m = toNum($('#ql-rem', el).value);
+    if (!r || r <= 0 || m == null || m < 0) { $('#ql-out', el).textContent = '1巻の長さと残りの長さを入れてください'; return; }
+    const v = Math.round((n + m / r) * 10000) / 10000; roll = r;
+    exact = n + m / r; q.value = fmtQty(v); touched = true;
+    $('#ql-out', el).innerHTML = `＝ <b>${fmtQty(v)}</b> 巻として登録します`;
+    setNote(`${n ? `未開封${n}＋` : ''}残り${m}m（${r}m巻）`);
+  };
+  $('#q-lenbtn', el).onclick = () => { lenBox.style.display = lenBox.style.display === 'none' ? '' : 'none'; if (lenBox.style.display === '') setTimeout(() => { const r = $('#ql-roll', el); if (r) (r.value ? $('#ql-rem', el) : r).focus(); }, 50); };
+  ['#ql-n', '#ql-roll', '#ql-rem'].forEach(id => $(id, el).oninput = calcLen);
   q.onkeydown = e => { if (e.key === 'Enter') { e.preventDefault(); onEnter(); } };
   q.onfocus = () => q.select();
   setTimeout(() => { q.focus(); q.select(); }, 50);
+  return () => {
+    let qty = toQty(q.value);
+    if (exact != null && fmtQty(exact) === q.value.trim()) qty = Math.round(exact * 10000) / 10000; // 1/3 などは丸めずに持つ
+    if (roll && opts.rollKey) { S.rollLens[opts.rollKey] = roll; kvSet('rollLens', S.rollLens); }
+    return { qty, note: noteEl.value.trim() };
+  };
 }
 
 /* 額縁を品番から選ぶ（商品名 → 仕上げ → サイズ → 数量） */
 let frameQ = '';
-const frameCount = g => g.items.reduce((a, it) => a + countedQty(it.p), 0);
+const frameCount = g => Math.round(g.items.reduce((a, it) => a + countedQty(it.p), 0) * 100) / 100;
 function framePicker() {
   modal(`<h3>額縁を品番から選ぶ</h3>
     <input id="fp-q" placeholder="品番（商品名）の一部　例：アテネ、ろーと、L型" value="${esc(frameQ)}" autocomplete="off" enterkeyhint="search">
@@ -393,7 +443,7 @@ function framePicker() {
 function frameDetail(g, finish) {
   const finishes = [...new Set(g.items.map(it => it.finish))];
   if (!finishes.includes(finish)) finish = finishes.length === 1 ? finishes[0] : null;
-  const fCount = f => g.items.filter(it => it.finish === f).reduce((a, it) => a + countedQty(it.p), 0);
+  const fCount = f => Math.round(g.items.filter(it => it.finish === f).reduce((a, it) => a + countedQty(it.p), 0) * 100) / 100;
   let sizesHtml = '<div class="muted">仕上げを選んでください</div>';
   if (finish) {
     const items = g.items.filter(it => it.finish === finish);
@@ -451,11 +501,11 @@ function manualForm(pre) {
     supEl.oninput = makerEl.oninput = refresh;
     rateEl.oninput = () => { st.rateEdited = true; refresh(); };
     refresh();
-    bindQty(el, () => $('[data-x="1"]', el).click());
+    const getQ = bindQty(el, () => $('[data-x="1"]', el).click(), { rollKey: 'manual\t' + supEl.value.trim() });
     setTimeout(() => (supEl.value ? $('#mf-name', el) : supEl).focus(), 60);
     $('[data-x="0"]', el).onclick = closeModal;
     $('[data-x="1"]', el).onclick = async () => {
-      const supplier = supEl.value.trim(), name = $('#mf-name', el).value.trim(), price = toNum($('#mf-price', el).value), qty = toNum($('#qty', el).value);
+      const supplier = supEl.value.trim(), name = $('#mf-name', el).value.trim(), price = toNum($('#mf-price', el).value), { qty, note } = getQ();
       if (!supplier) return toast('仕入先を入れてください');
       if (!name) return toast('商品名を入れてください');
       if (price == null) return toast(st.kind === 'manual_jodai' ? '上代を入れてください' : '下代を入れてください');
@@ -467,7 +517,7 @@ function manualForm(pre) {
         if (r != null && (r <= 0 || r > 1.5)) return toast('掛率は 0.6 のように入れてください');
         if (r != null && r !== autoRate()) rate = r; // 掛率表と同じなら持たない（あとで掛率表を直したとき反映されるように）
       }
-      await addLine({ kind: st.kind, supplier, maker: makerEl.value.trim(), jan: normJan($('#mf-jan', el).value), code: $('#mf-code', el).value.trim(), name, jodai: isJ ? price : null, gedai: isJ ? null : price, rate, qty });
+      await addLine({ kind: st.kind, supplier, maker: makerEl.value.trim(), jan: normJan($('#mf-jan', el).value), code: $('#mf-code', el).value.trim(), name, jodai: isJ ? price : null, gedai: isJ ? null : price, rate, qty, note });
       S.lastManual = { kind: st.kind, supplier }; kvSet('lastManual', S.lastManual); buildSuppliers();
       closeModal(); toast(`登録：${name.slice(0, 18)} × ${qty}`);
       if (S.page === 'input') renderInput(); else if (S.page === 'list') renderList();
@@ -622,7 +672,7 @@ function panelDone(inScanner) {
 /* ===== 画面：一覧 ===== */
 function renderList() {
   const el = $('#p-list');
-  const total = S.lines.reduce((a, l) => a + l.qty, 0);
+  const total = fmtQty(S.lines.reduce((a, l) => a + l.qty, 0));
   el.innerHTML = `<div class="card">
       <div class="row"><div class="grow"><b>${S.lines.length}</b> 行・<b>${total}</b> 点</div><button class="primary" id="ls-send" ${S.sending ? 'disabled' : ''}>ドライブに送信</button></div>
       <div class="muted" style="margin-top:6px">${S.sentAt ? '最終送信 ' + hhmm(S.sentAt) : 'まだ送信していません'}${isDirty() ? '・<span class="warn">送っていない変更があります</span>' : ''}${S.set.autoSend && S.set.url ? '（ネットにつながっていれば自動で送ります）' : ''}</div>
@@ -651,16 +701,16 @@ function editLine(l) {
       ${isJ ? `<div class="field grow"><label>この商品だけの掛率（空欄＝掛率表）</label><input id="el-rate" inputmode="decimal" value="${l.rate ?? ''}" placeholder="${rateFor(l.supplier, l.maker, null) ?? '未設定'}"></div>` : ''}</div>`
       : `<div style="font-weight:700;overflow-wrap:anywhere">${esc(l.name)}</div><div class="muted">${esc(l.supplier)}｜${esc(l.code)}｜JAN ${esc(l.jan)}</div>${priceFieldsHtml(l)}<div class="muted">価格を直すと、この端末の同じ商品の行もすべて直ります。</div>`}
     <div class="field" style="margin-top:10px"><label>売り場</label><input id="el-place" value="${esc(l.place || '')}"></div>
-    <div class="field"><label>数量</label>${qtyBox(l.qty)}</div>
+    <div class="field"><label>数量</label>${qtyBox(l.qty, l.note || '')}</div>
     <div class="muted">登録 ${hhmm(l.at)}</div>
     <div class="acts"><button class="danger" data-x="del">削除</button><span class="grow"></span><button data-x="0">やめる</button><button class="primary" data-x="1">保存</button></div>`, el => {
     const mBase = { supplier: l.supplier, maker: l.maker, rate: l.rate, jodai: l.mJodai !== undefined ? l.mJodai : l.jodai, gedai: l.mGedai !== undefined ? l.mGedai : l.gedai };
     const getPrice = manual ? null : bindPriceFields(el, mBase, l);
-    bindQty(el, () => $('[data-x="1"]', el).click());
+    const getQ = bindQty(el, () => $('[data-x="1"]', el).click(), { rollKey: manual ? 'manual\t' + l.supplier : pkey(l) });
     $('[data-x="0"]', el).onclick = closeModal;
-    $('[data-x="del"]', el).onclick = async () => { if (!(await confirmBox(`「${esc(l.name)}」× ${l.qty} を削除します。`, '削除', true))) return editLine(l); await removeLine(l); toast('削除しました'); refreshPage(); };
+    $('[data-x="del"]', el).onclick = async () => { if (!(await confirmBox(`「${esc(l.name)}」× ${fmtQty(l.qty)} を削除します。`, '削除', true))) return editLine(l); await removeLine(l); toast('削除しました'); refreshPage(); };
     $('[data-x="1"]', el).onclick = async () => {
-      const qty = toNum($('#qty', el).value);
+      const { qty, note } = getQ();
       if (!qty || qty < 0) return toast('数量を入れてください（消すときは「削除」）');
       if (manual) {
         const name = $('#el-name', el).value.trim(), price = toNum($('#el-price', el).value), sup = $('#el-sup', el).value.trim();
@@ -673,7 +723,7 @@ function editLine(l) {
         if (l.mJodai === undefined) { l.mJodai = mBase.jodai; l.mGedai = mBase.gedai; }
         if (pr.jodai !== l.jodai || pr.gedai !== l.gedai) await applyFix(l, pr);
       }
-      l.qty = qty; l.place = $('#el-place', el).value.trim();
+      l.qty = qty; l.note = note; l.place = $('#el-place', el).value.trim();
       await saveLine(l); closeModal(); toast('保存しました'); refreshPage();
     };
   });
@@ -698,13 +748,13 @@ function renderSum() {
       <h2>この端末の集計</h2>
       <div class="muted">在庫金額（下代合計）</div><div class="total">¥${yen(t.m + t.r + t.h)}</div>
       <div class="kv" style="font-size:14px;margin-top:4px"><span>内訳：下代（マスタ・修正）</span><span>¥${yen(t.m)}</span><span>内訳：上代×掛率</span><span>¥${yen(t.r)}</span><span>内訳：手入力の下代</span><span>¥${yen(t.h)}</span></div>
-      <div class="muted">${S.lines.length}行・${t.qty}点</div>
+      <div class="muted">${S.lines.length}行・${fmtQty(t.qty)}点</div>
       ${t.ng.length ? `<div class="warn" style="margin-top:8px">掛率がない・金額がない行が ${t.ng.length} 行あり、金額に入っていません。<button class="small" id="sm-ng">見る</button></div>` : ''}
       <div class="muted" style="margin-top:10px">全部の端末を合わせた金額は、Googleドライブのスプレッドシート「集計」シートで見られます（各端末が送信すると自動で作り直されます）。</div>
     </div>
     <div class="card"><h2>仕入先ごと</h2>
       <table><tr><th>仕入先</th><th class="num">数量</th><th class="num">下代合計</th></tr>
-      ${by.map(([sup, s]) => `<tr><td>${esc(sup)}${s.ng ? ' <span class="badge b-warn">未設定' + s.ng + '</span>' : ''}<div class="muted">掛率 ${rateFor(sup, '', null) ?? '—'}${S.supFlag.get(sup) ? '（マスタの下代を使わない）' : ''}</div></td><td class="num">${s.qty}</td><td class="num"><b>${yen(s.sum)}</b></td></tr>`).join('') || '<tr><td colspan="3" class="muted">まだ登録がありません</td></tr>'}
+      ${by.map(([sup, s]) => `<tr><td>${esc(sup)}${s.ng ? ' <span class="badge b-warn">未設定' + fmtQty(s.ng) + '</span>' : ''}<div class="muted">掛率 ${rateFor(sup, '', null) ?? '—'}${S.supFlag.get(sup) ? '（マスタの下代を使わない）' : ''}</div></td><td class="num">${fmtQty(s.qty)}</td><td class="num"><b>${yen(s.sum)}</b></td></tr>`).join('') || '<tr><td colspan="3" class="muted">まだ登録がありません</td></tr>'}
       </table></div>`;
   const b = $('#sm-ng'); if (b) b.onclick = () => modal(`<h3>金額に入っていない行</h3><ul class="list">${t.ng.map(lineLi).join('')}</ul><div class="muted">仕入先の掛率は、スプレッドシートの「掛率表」で追加・変更できます（変更後「設定」→「マスタと掛率を更新」）。</div><div class="acts"><button class="primary" data-x>閉じる</button></div>`, el => {
     $('[data-x]', el).onclick = closeModal;
@@ -814,8 +864,8 @@ async function importMasterCSV(file) {
 function csvCell(v) { v = String(v ?? ''); return /[",\n\r]/.test(v) ? '"' + v.replace(/"/g, '""') + '"' : v; }
 async function exportCSV() {
   const kindName = { master: 'マスタ', manual_jodai: '手入力・上代', manual_gedai: '手入力・下代' };
-  const head = ['棚卸名', '端末', '担当者', '入力方法', '仕入先', 'メーカー', 'JAN', '品番', '商品名', '上代', '下代', '掛率', '数量', '売り場', '計算方法', '下代金額', '登録日時', '価格修正', 'マスタの上代', 'マスタの下代'];
-  const lines = [head.join(',')].concat(S.lines.map(l => { const v = valueOf(l); return [S.set.session, S.set.device, S.set.staff, kindName[l.kind], l.supplier, l.maker, l.jan, l.code, l.name, l.jodai, l.gedai, v.rate, l.qty, l.place, v.type, v.amount, new Date(l.at).toLocaleString('ja-JP'), l.fix ? '○' : '', l.fix ? l.mJodai : '', l.fix ? l.mGedai : ''].map(csvCell).join(','); }));
+  const head = ['棚卸名', '端末', '担当者', '入力方法', '仕入先', 'メーカー', 'JAN', '品番', '商品名', '上代', '下代', '掛率', '数量', '売り場', '計算方法', '下代金額', '登録日時', '価格修正', 'マスタの上代', 'マスタの下代', 'メモ'];
+  const lines = [head.join(',')].concat(S.lines.map(l => { const v = valueOf(l); return [S.set.session, S.set.device, S.set.staff, kindName[l.kind], l.supplier, l.maker, l.jan, l.code, l.name, l.jodai, l.gedai, v.rate, l.qty, l.place, v.type, v.amount, new Date(l.at).toLocaleString('ja-JP'), l.fix ? '○' : '', l.fix ? l.mJodai : '', l.fix ? l.mGedai : '', l.note || ''].map(csvCell).join(','); }));
   const file = new File(['﻿' + lines.join('\r\n')], `棚卸_${S.set.device || '端末'}_${today()}.csv`, { type: 'text/csv' });
   try {
     if (navigator.canShare && navigator.canShare({ files: [file] })) { await navigator.share({ files: [file], title: file.name }); return; }
@@ -831,6 +881,7 @@ async function exportCSV() {
   S.lastManual = await kvGet('lastManual', S.lastManual);
   S.sentAt = await kvGet('sentAt', 0);
   S.camId = await kvGet('camId', '');
+  S.rollLens = await kvGet('rollLens', {});
   S.changedAt = await kvGet('changedAt', 0);
   S.rates = await kvGet('rates', []);
   S.master = await kvGet('master', null);
